@@ -15,13 +15,14 @@ import (
 )
 
 const (
-	defaultMaxLogFileSize  int64 = 100 * 1024 * 1024
-	defaultMaxLogBackups         = 30
-	defaultFlushInterval         = time.Second
-	defaultLogBufferSize         = 1024 * 1024
-	MaxBufferedLogFileSize       = 50 * 1024 * 1024
-	WriteLogFileSize             = defaultLogBufferSize
-	maxRollingLogSequence        = 99999
+	defaultMaxLogFileSize     int64 = 100 * 1024 * 1024
+	defaultMaxLogBackups            = 30
+	defaultFlushInterval            = time.Second
+	initialForceFlushDuration       = 10 * time.Second
+	defaultLogBufferSize            = 1024 * 1024
+	MaxBufferedLogFileSize          = 50 * 1024 * 1024
+	WriteLogFileSize                = defaultLogBufferSize
+	maxRollingLogSequence           = 99999
 )
 
 type RollingLogConfig struct {
@@ -94,6 +95,7 @@ func SetOutputWithConfig(cfg RollingLogConfig) {
 	l.SetOutput(writer)
 	writer.forceFlush(true)
 	go writer.autoFlush()
+	go writer.disableForceFlushAfter(initialForceFlushDuration)
 }
 
 func setOutput(logBaseName, logDir string) {
@@ -391,6 +393,17 @@ func (b *BufferedLogWriter) forceFlush(flush bool) {
 	if flush != b.flushForce {
 		fmt.Printf("force flush flag change to : %v\n", flush)
 		b.flushForce = flush
+	}
+}
+
+func (b *BufferedLogWriter) disableForceFlushAfter(d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		b.forceFlush(false)
+	case <-b.chanDone:
 	}
 }
 

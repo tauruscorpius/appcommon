@@ -103,6 +103,21 @@ func TestForceFlush(t *testing.T) {
 		}
 	})
 
+	t.Run("DisableForceFlushAfter", func(t *testing.T) {
+		testWriter := newTestBufferedLogWriter(t, "test_disable_force_flush")
+		testWriter.forceFlush(true)
+
+		go testWriter.disableForceFlushAfter(time.Millisecond)
+		deadline := time.Now().Add(time.Second)
+		for testWriter.isForceFlush() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if testWriter.isForceFlush() {
+			t.Errorf("Expected force flush to be disabled after timer")
+		}
+		testWriter.Close()
+	})
+
 	t.Run("ForceFlush_ImmediateWrite_BypassesBuffer", func(t *testing.T) {
 		writer.forceFlush(true)
 
