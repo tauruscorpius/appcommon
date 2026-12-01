@@ -160,10 +160,12 @@ func sigCallback(sigs chan os.Signal) {
 
 		start := time.Now()
 		wait := time.After(2 * time.Second)
+		exitHandlersCompleted := false
 		select {
 		case <-wait:
 			Log.Errorf("Execute Exit Func Chain List Timeout, Exit System Right Now\n")
 		case m := <-op:
+			exitHandlersCompleted = true
 			now := time.Now()
 			if now.Sub(start) < time.Second {
 				time.Sleep(time.Second - now.Sub(start))
@@ -192,7 +194,13 @@ func sigCallback(sigs chan os.Signal) {
 			Log.Errorf("Unknown exit signal type %T, exiting with code 1\n", sig)
 		}
 
-		Log.CloseOutput()
+		if exitHandlersCompleted {
+			Log.CloseOutput()
+		} else {
+			// Exit handlers may still be logging after the timeout. Keep the
+			// writer attached so those logs do not fall back to startup routing.
+			Log.Flush()
+		}
 		os.Exit(exitCode)
 	}()
 }

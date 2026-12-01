@@ -43,7 +43,7 @@ func (r *logOutputRouter) WriteLevel(level logrus.Level, p []byte) (int, error) 
 	}
 
 	r.appendStartupLocked(level, p)
-	if level <= logrus.CriticalLevel {
+	if level <= logrus.ErrorLevel {
 		_, _ = os.Stderr.Write(p)
 	}
 	return len(p), nil

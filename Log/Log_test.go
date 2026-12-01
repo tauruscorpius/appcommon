@@ -99,6 +99,9 @@ func TestLogOutputRouter_ReplaysStartupLogsAndReportsErrors(t *testing.T) {
 	if _, err := router.WriteLevel(logrus.InfoLevel, []byte("startup info\n")); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := router.WriteLevel(logrus.CriticalLevel, []byte("startup critical\n")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := router.WriteLevel(logrus.ErrorLevel, []byte("startup error\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +115,9 @@ func TestLogOutputRouter_ReplaysStartupLogsAndReportsErrors(t *testing.T) {
 	}
 	if strings.Contains(string(stderrData), "startup info") {
 		t.Fatalf("startup info must not be written to stderr: %s", stderrData)
+	}
+	if strings.Contains(string(stderrData), "startup critical") {
+		t.Fatalf("startup critical must not be written to stderr: %s", stderrData)
 	}
 	if !strings.Contains(string(stderrData), "startup error") {
 		t.Fatalf("startup error must be written synchronously to stderr: %s", stderrData)
@@ -133,7 +139,9 @@ func TestLogOutputRouter_ReplaysStartupLogsAndReportsErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "startup info") || !strings.Contains(string(data), "startup error") {
+	if !strings.Contains(string(data), "startup info") ||
+		!strings.Contains(string(data), "startup critical") ||
+		!strings.Contains(string(data), "startup error") {
 		t.Fatalf("expected all startup logs to be replayed, got %s", data)
 	}
 }
