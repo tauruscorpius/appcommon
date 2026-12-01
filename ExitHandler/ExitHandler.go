@@ -86,7 +86,7 @@ func (t *ExitProcHandler) SetStatus(s SystemStatus) {
 	} else {
 		str = "nil"
 	}
-	fmt.Printf("%s System Status Change : %s -> %v\n", time.Now().String(), str, s)
+	Log.Infof("%s System Status Change : %s -> %v\n", time.Now().String(), str, s)
 
 }
 
@@ -107,10 +107,10 @@ func (t *ExitProcHandler) Execute(op chan bool) {
 }
 
 var (
-	once            sync.Once
-	exitExecutor    *ExitProcHandler
-	userExitFunc    = func(code int) {}
-	exitProcessing  int32
+	once           sync.Once
+	exitExecutor   *ExitProcHandler
+	userExitFunc   = func(code int) {}
+	exitProcessing int32
 )
 
 func GetExitFuncChain() *ExitProcHandler {
@@ -140,24 +140,24 @@ func sigNotify() {
 func sigCallback(sigs chan os.Signal) {
 	go func() {
 		sig := <-sigs
-		
+
 		if !atomic.CompareAndSwapInt32(&exitProcessing, 0, 1) {
 			Log.Warnf("Exit already in progress, ignoring signal: %s\n", sig)
 			return
 		}
-		
+
 		Log.Criticalf("Receive Signal: %s\n", sig)
-		
+
 		if exitExecutor == nil {
 			Log.Errorf("exitExecutor is nil, cannot process exit gracefully\n")
 			os.Exit(-1)
 			return
 		}
-		
+
 		op := make(chan bool)
 		exitExecutor.SetExitFlag()
 		go exitExecutor.Execute(op)
-		
+
 		start := time.Now()
 		wait := time.After(2 * time.Second)
 		select {
@@ -170,26 +170,30 @@ func sigCallback(sigs chan os.Signal) {
 			}
 			Log.Criticalf("Execute Exit Fun Chain List Result : %v\n", m)
 		}
-		
-		Log.CloseOutput()
+
 		lookupArgs := LookupArgs.GetLookupAppArgs()
 		app := lookupArgs.AppName + "." + lookupArgs.Identifier
 		_ = Stack.DumpAppStack(app, true)
 		exitExecutor.SetStatus(SystemExited)
-		
+
+		exitCode := 1
 		switch ty := sig.(type) {
 		case UserExitSignal:
 			fmt.Printf("Exit with user exit signal %s\n", sig)
-			os.Exit(int(ty))
+			exitCode = int(ty)
 		case os.Signal:
 			fmt.Printf("Exit with os signal %s\n", sig)
 			if syscallSig, ok := ty.(syscall.Signal); ok {
-				os.Exit(int(syscallSig))
+				exitCode = int(syscallSig)
 			} else {
 				Log.Errorf("Unknown signal type, exiting with code 1\n")
-				os.Exit(1)
 			}
+		default:
+			Log.Errorf("Unknown exit signal type %T, exiting with code 1\n", sig)
 		}
+
+		Log.CloseOutput()
+		os.Exit(exitCode)
 	}()
 }
 

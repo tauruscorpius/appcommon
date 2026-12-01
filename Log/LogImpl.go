@@ -12,17 +12,17 @@ import (
 	"time"
 
 	"github.com/tauruscorpius/appcommon/Consts"
+	"github.com/tauruscorpius/logrus"
 )
 
 const (
-	defaultMaxLogFileSize     int64 = 100 * 1024 * 1024
-	defaultMaxLogBackups            = 30
-	defaultFlushInterval            = time.Second
-	initialForceFlushDuration       = 10 * time.Second
-	defaultLogBufferSize            = 1024 * 1024
-	MaxBufferedLogFileSize          = 50 * 1024 * 1024
-	WriteLogFileSize                = defaultLogBufferSize
-	maxRollingLogSequence           = 99999
+	defaultMaxLogFileSize  int64 = 100 * 1024 * 1024
+	defaultMaxLogBackups         = 30
+	defaultFlushInterval         = time.Second
+	defaultLogBufferSize         = 1024 * 1024
+	MaxBufferedLogFileSize       = 50 * 1024 * 1024
+	WriteLogFileSize             = defaultLogBufferSize
+	maxRollingLogSequence        = 99999
 )
 
 type RollingLogConfig struct {
@@ -51,7 +51,6 @@ type BufferedLogWriter struct {
 	activeSince time.Time
 	sequence    uint64
 	currentSize int64
-	flushForce  bool
 	closed      bool
 
 	chanFlush chan struct{}
@@ -92,10 +91,10 @@ func SetOutputWithConfig(cfg RollingLogConfig) {
 	bufferLogWriter = writer
 	bufferLogWriterMu.Unlock()
 
-	l.SetOutput(writer)
-	writer.forceFlush(true)
 	go writer.autoFlush()
-	go writer.disableForceFlushAfter(initialForceFlushDuration)
+	if err := outputRouter.setTarget(writer); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "replay startup logs error: %v\n", err)
+	}
 }
 
 func setOutput(logBaseName, logDir string) {
@@ -139,6 +138,10 @@ func withRollingLogConfigDefaults(cfg RollingLogConfig) RollingLogConfig {
 }
 
 func (b *BufferedLogWriter) Write(p []byte) (n int, err error) {
+	return b.WriteLevel(logrus.InfoLevel, p)
+}
+
+func (b *BufferedLogWriter) WriteLevel(level logrus.Level, p []byte) (n int, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -152,8 +155,13 @@ func (b *BufferedLogWriter) Write(p []byte) (n int, err error) {
 	if err != nil {
 		return n, err
 	}
-	if b.flushForce || b.buffer.Len() >= b.cfg.BufferSize {
+	if b.buffer.Len() >= b.cfg.BufferSize || level <= logrus.CriticalLevel {
 		if err := b.flushLocked(); err != nil {
+			return n, err
+		}
+	}
+	if level <= logrus.FatalLevel && b.fileHandle != nil {
+		if err := b.fileHandle.Sync(); err != nil {
 			return n, err
 		}
 	}
@@ -386,27 +394,6 @@ func (b *BufferedLogWriter) closeFileLocked() {
 	}
 }
 
-func (b *BufferedLogWriter) forceFlush(flush bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if flush != b.flushForce {
-		fmt.Printf("force flush flag change to : %v\n", flush)
-		b.flushForce = flush
-	}
-}
-
-func (b *BufferedLogWriter) disableForceFlushAfter(d time.Duration) {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		b.forceFlush(false)
-	case <-b.chanDone:
-	}
-}
-
 func (b *BufferedLogWriter) autoFlush() {
 	ticker := time.NewTicker(b.cfg.FlushInterval)
 	defer ticker.Stop()
@@ -470,13 +457,6 @@ func (b *BufferedLogWriter) resetBuffer() {
 	b.buffer.Reset()
 }
 
-func (b *BufferedLogWriter) isForceFlush() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.flushForce
-}
-
 func (b *BufferedLogWriter) isFileOpen() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -484,16 +464,23 @@ func (b *BufferedLogWriter) isFileOpen() bool {
 	return b.fileHandle != nil
 }
 
-func ForceFlush(forceFlush bool) {
+// Flush synchronously writes the current in-memory log buffer.
+func Flush() {
 	if writer := getBufferedLogWriter(); writer != nil {
-		writer.forceFlush(forceFlush)
+		writer.flush()
 	}
 }
 
 func CloseOutput() {
-	if writer := getBufferedLogWriter(); writer != nil {
-		writer.closeAndWait()
+	bufferLogWriterMu.Lock()
+	writer := bufferLogWriter
+	bufferLogWriter = nil
+	bufferLogWriterMu.Unlock()
+	if writer == nil {
+		return
 	}
+	outputRouter.clearTarget(writer)
+	writer.closeAndWait()
 }
 
 func getLogWriterAndKey() (*BufferedLogWriter, string) {

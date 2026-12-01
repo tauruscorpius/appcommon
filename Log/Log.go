@@ -1,14 +1,17 @@
 package Log
 
 import (
-	"github.com/tauruscorpius/logrus"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/tauruscorpius/logrus"
 )
 
-var l = logrus.New()
+var (
+	l            = logrus.New()
+	outputRouter = newLogOutputRouter()
+)
 
 var (
 	WithField  = l.WithField
@@ -83,5 +86,5 @@ func Init() {
 		}}
 	l.SetFormatter(formatter)
 	l.SetLevel(logrus.TraceLevel)
-	l.SetOutput(os.Stdout)
+	l.SetOutput(outputRouter)
 }

@@ -1,12 +1,15 @@
 package Log
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tauruscorpius/logrus"
 )
 
 func newTestBufferedLogWriter(t *testing.T, logKey string) *BufferedLogWriter {
@@ -45,101 +48,111 @@ func TestLogOut(t *testing.T) {
 	time.Sleep(time.Second)
 }
 
-func TestForceFlush(t *testing.T) {
-	writer := newTestBufferedLogWriter(t, "test_force_flush")
-	writer.CheckLogDirExists("test_force_flush")
-	writer.CheckLogFileRotation()
+func TestBufferedLogWriter_LevelAwareFlush(t *testing.T) {
+	logDir := t.TempDir()
+	writer := newBufferedLogWriter(RollingLogConfig{
+		Dir:           logDir,
+		LogKey:        "test_level_flush",
+		FlushInterval: time.Hour,
+		BufferSize:    1024,
+	})
+	defer writer.Close()
 
-	go writer.autoFlush()
+	info := []byte("buffered info\n")
+	if _, err := writer.WriteLevel(logrus.InfoLevel, info); err != nil {
+		t.Fatal(err)
+	}
+	if testBufferLen(writer) == 0 {
+		t.Fatal("info log should remain buffered")
+	}
 
-	t.Run("ForceFlush_EnablesImmediateFlush", func(t *testing.T) {
-		writer.forceFlush(true)
-		if !writer.flushForce {
-			t.Errorf("Expected flushForce to be true, got false")
-		}
+	critical := []byte("critical failure\n")
+	if _, err := writer.WriteLevel(logrus.CriticalLevel, critical); err != nil {
+		t.Fatal(err)
+	}
+	if testBufferLen(writer) != 0 {
+		t.Fatal("critical log should flush the complete buffer")
+	}
 
-		testData := []byte("test log entry with force flush enabled\n")
-		n, err := writer.Write(testData)
-		if err != nil {
-			t.Errorf("Write failed: %v", err)
-		}
-		if n != len(testData) {
-			t.Errorf("Expected to write %d bytes, wrote %d", len(testData), n)
-		}
+	data, err := os.ReadFile(filepath.Join(logDir, "test_level_flush.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), string(info)) || !strings.Contains(string(data), string(critical)) {
+		t.Fatalf("expected info and critical logs in order, got %s", data)
+	}
+}
 
-		time.Sleep(100 * time.Millisecond)
-
-		bufferLen := testBufferLen(writer)
-		if bufferLen != 0 {
-			t.Errorf("Expected buffer to be empty with force flush (immediate write), got %d bytes", bufferLen)
-		}
+func TestLogOutputRouter_ReplaysStartupLogsAndReportsErrors(t *testing.T) {
+	router := newLogOutputRouter()
+	originalStderr := os.Stderr
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = stderrWriter
+	t.Cleanup(func() {
+		os.Stderr = originalStderr
+		_ = stderrReader.Close()
 	})
 
-	t.Run("ForceFlush_DisablesImmediateFlush", func(t *testing.T) {
-		writer.forceFlush(false)
-		if writer.flushForce {
-			t.Errorf("Expected flushForce to be false, got true")
-		}
+	if _, err := router.WriteLevel(logrus.InfoLevel, []byte("startup info\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.WriteLevel(logrus.ErrorLevel, []byte("startup error\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stderrWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = originalStderr
+	stderrData, err := io.ReadAll(stderrReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(stderrData), "startup info") {
+		t.Fatalf("startup info must not be written to stderr: %s", stderrData)
+	}
+	if !strings.Contains(string(stderrData), "startup error") {
+		t.Fatalf("startup error must be written synchronously to stderr: %s", stderrData)
+	}
+
+	logDir := t.TempDir()
+	writer := newBufferedLogWriter(RollingLogConfig{
+		Dir:           logDir,
+		LogKey:        "startup_replay",
+		FlushInterval: time.Hour,
+		BufferSize:    1024,
 	})
+	defer writer.Close()
+	if err := router.setTarget(writer); err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("ForceFlush_GlobalFunction", func(t *testing.T) {
-		setOutput("test_global_force_flush", t.TempDir())
-		defer CloseOutput()
+	data, err := os.ReadFile(filepath.Join(logDir, "startup_replay.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "startup info") || !strings.Contains(string(data), "startup error") {
+		t.Fatalf("expected all startup logs to be replayed, got %s", data)
+	}
+}
 
-		ForceFlush(true)
-		writer, _ := getLogWriterAndKey()
-		if writer == nil {
-			t.Fatal("bufferLogWriter should not be nil after SetOutput")
-		}
-		flushForce := writer.isForceFlush()
-		if !flushForce {
-			t.Errorf("Expected global flushForce to be true")
-		}
+func TestLogOutputRouter_BoundsStartupBuffer(t *testing.T) {
+	router := newLogOutputRouter()
+	payload := []byte(strings.Repeat("x", maxStartupLogBufferSize+128))
+	if _, err := router.WriteLevel(logrus.InfoLevel, payload); err != nil {
+		t.Fatal(err)
+	}
 
-		ForceFlush(false)
-		flushForce = writer.isForceFlush()
-		if flushForce {
-			t.Errorf("Expected global flushForce to be false")
-		}
-	})
-
-	t.Run("DisableForceFlushAfter", func(t *testing.T) {
-		testWriter := newTestBufferedLogWriter(t, "test_disable_force_flush")
-		testWriter.forceFlush(true)
-
-		go testWriter.disableForceFlushAfter(time.Millisecond)
-		deadline := time.Now().Add(time.Second)
-		for testWriter.isForceFlush() && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if testWriter.isForceFlush() {
-			t.Errorf("Expected force flush to be disabled after timer")
-		}
-		testWriter.Close()
-	})
-
-	t.Run("ForceFlush_ImmediateWrite_BypassesBuffer", func(t *testing.T) {
-		writer.forceFlush(true)
-
-		initialBufferLen := testBufferLen(writer)
-		testData := []byte("immediate write test\n")
-		n, err := writer.Write(testData)
-
-		if err != nil {
-			t.Errorf("Write failed: %v", err)
-		}
-		if n != len(testData) {
-			t.Errorf("Expected to write %d bytes, wrote %d", len(testData), n)
-		}
-
-		bufferLen := testBufferLen(writer)
-		if bufferLen != initialBufferLen {
-			t.Errorf("Expected buffer length to remain %d (bypass buffer), got %d", initialBufferLen, bufferLen)
-		}
-	})
-
-	writer.writeCloseChan()
-	time.Sleep(100 * time.Millisecond)
+	router.mu.Lock()
+	defer router.mu.Unlock()
+	if router.startupBytes > maxStartupLogBufferSize {
+		t.Fatalf("startup buffer grew to %d bytes", router.startupBytes)
+	}
+	if router.droppedBytes != 128 {
+		t.Fatalf("droppedBytes=%d, want 128", router.droppedBytes)
+	}
 }
 
 func TestBufferedLogWriter_Write(t *testing.T) {
@@ -183,8 +196,6 @@ func TestBufferedLogWriter_Write(t *testing.T) {
 		testWriter.CheckLogFileRotation()
 		defer testWriter.Close()
 
-		testWriter.forceFlush(false)
-
 		fillData := []byte(strings.Repeat("x", MaxBufferedLogFileSize))
 		testFillBuffer(testWriter, fillData)
 
@@ -211,7 +222,6 @@ func TestBufferedLogWriter_Flush(t *testing.T) {
 	}()
 
 	t.Run("Flush_WritesBufferToFile", func(t *testing.T) {
-		writer.forceFlush(false)
 		testData := []byte("test flush data\n")
 		writer.Write(testData)
 
@@ -689,7 +699,6 @@ func TestBufferedLogWriter_RecreatesRemovedCurrentLogFile(t *testing.T) {
 func TestCloseOutput_FlushesBufferedLogs(t *testing.T) {
 	logDir := t.TempDir()
 	setOutput("test_close_flush", logDir)
-	ForceFlush(false)
 	Infof("buffered close flush")
 	CloseOutput()
 
@@ -719,7 +728,6 @@ func TestCloseOutput_FlushesBufferedLogs(t *testing.T) {
 func TestCloseOutput_DoesNotCreateLogFileWhenNoBufferedLogs(t *testing.T) {
 	logDir := t.TempDir()
 	setOutput("test_close_empty", logDir)
-	ForceFlush(false)
 	CloseOutput()
 
 	if _, err := os.Stat(filepath.Join(logDir, "test_close_empty.log")); !os.IsNotExist(err) {
