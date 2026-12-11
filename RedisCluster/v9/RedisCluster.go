@@ -49,7 +49,7 @@ func (t *RedisClusterBase) ClusterInit(redisPool *RedisClusterConfig) error {
 		t.cluster = nil
 		return nil
 	}
-	Log.Criticalf("Redis Pool : %+v", *redisPool)
+	Log.Criticalf("Redis Pool : addrs=%v, authEnabled=%t\n", redisPool.pool, redisPool.redisPassword != "")
 	option := &redis.ClusterOptions{
 		Addrs:        redisPool.pool,
 		DialTimeout:  5 * time.Second,
