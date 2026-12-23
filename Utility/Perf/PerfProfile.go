@@ -1,9 +1,14 @@
 package Perf
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -11,67 +16,130 @@ import (
 	"github.com/tauruscorpius/appcommon/Utility/UUID"
 )
 
+const (
+	localPProfTTL     = 5 * time.Minute
+	shutdownTimeout   = 3 * time.Second
+	pprofSocketSubdir = "pprof"
+)
+
 type PerfProfServer struct {
-	rw     sync.Mutex
-	server *http.Server
-	addr   string
-	id     string
+	rw         sync.Mutex
+	server     *http.Server
+	listener   net.Listener
+	timer      *time.Timer
+	socketPath string
+	id         string
 }
 
-var (
-	profServer PerfProfServer
-)
+var profServer PerfProfServer
 
 func CheckPerfProfile() string {
 	return profServer.check()
 }
 
-func StartPerfProfile(addr string) error {
-	if addr == "" {
-		return errors.New("invalid address: " + addr)
-	}
-
-	return profServer.start(addr)
+// StartLocalPProf starts a temporary pprof server on a user-only Unix socket.
+// The server is always stopped automatically after five minutes.
+func StartLocalPProf() (string, error) {
+	return profServer.start(localPProfTTL)
 }
 
 func StopPerfProfile() error {
-	return profServer.stop(true)
+	return profServer.stopCurrent("", "signal")
 }
 
-func (t *PerfProfServer) start(addr string) error {
+func (t *PerfProfServer) start(ttl time.Duration) (string, error) {
+	if ttl <= 0 || ttl > localPProfTTL {
+		return "", fmt.Errorf("invalid pprof TTL: %s", ttl)
+	}
+
 	t.rw.Lock()
 	defer t.rw.Unlock()
 
 	if t.server != nil {
-		return errors.New("server already started @" + profServer.addr + " id : " + t.id)
+		return "", errors.New("pprof server already started at " + t.socketPath)
+	}
+
+	homeDir := os.Getenv("HOME")
+	if homeDir == "" || !filepath.IsAbs(homeDir) {
+		return "", errors.New("HOME must be an absolute path for local pprof")
+	}
+	socketDir := filepath.Join(homeDir, "log", pprofSocketSubdir)
+	if err := os.MkdirAll(socketDir, 0700); err != nil {
+		return "", fmt.Errorf("create pprof socket directory: %w", err)
+	}
+	if err := os.Chmod(socketDir, 0700); err != nil {
+		return "", fmt.Errorf("secure pprof socket directory: %w", err)
+	}
+
+	socketPath := filepath.Join(socketDir, fmt.Sprintf("%d.sock", os.Getpid()))
+	if err := removeStaleSocket(socketPath); err != nil {
+		return "", err
+	}
+
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return "", fmt.Errorf("listen on pprof Unix socket: %w", err)
+	}
+	if err := os.Chmod(socketPath, 0600); err != nil {
+		_ = listener.Close()
+		_ = os.Remove(socketPath)
+		return "", fmt.Errorf("secure pprof Unix socket: %w", err)
 	}
 
 	id := UUID.GetUid()
-	server := &http.Server{Addr: addr}
+	server := &http.Server{
+		Handler:           newPProfMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 * 1024,
+	}
 
-	t.id = id
 	t.server = server
-	t.addr = addr
-
-	go func(server *http.Server) {
-		Log.Criticalf("Starting pprof server on %s, id : %s\n", addr, id)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			Log.Errorf("pprof server failed: %s, id : %s", err, id)
+	t.listener = listener
+	t.socketPath = socketPath
+	t.id = id
+	t.timer = time.AfterFunc(ttl, func() {
+		if err := t.stopCurrent(id, "expired"); err != nil {
+			Log.Errorf("stop expired local pprof failed: %v\n", err)
 		}
-		Log.Criticalf("Exiting pprof server on %s, id : %s\n", addr, id)
-		t.stopCurrent(false, id)
-	}(server)
+	})
 
 	go func() {
-		start := time.Now()
-		Log.Criticalf("Start Timing pprof server on %s, it will be automatic closed after 12 hour, id : %s.\n", addr, id)
-		for t.isRunning(id) && time.Since(start) < 12*time.Hour {
-			time.Sleep(time.Second)
+		Log.Criticalf("Local pprof started, socket=%s, expires in %s\n", socketPath, ttl)
+		err := server.Serve(listener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			Log.Errorf("local pprof server failed: %v\n", err)
 		}
-		Log.Criticalf("Exit timing pprof server on %s, id : %s.\n", addr, id)
-		t.stopCurrent(true, id)
+		t.finishCurrent(id)
 	}()
 
+	return socketPath, nil
+}
+
+func newPProfMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
+}
+
+func removeStaleSocket(socketPath string) error {
+	info, err := os.Lstat(socketPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect existing pprof socket: %w", err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return errors.New("refusing to remove non-socket pprof path: " + socketPath)
+	}
+	if err := os.Remove(socketPath); err != nil {
+		return fmt.Errorf("remove stale pprof socket: %w", err)
+	}
 	return nil
 }
 
@@ -82,42 +150,66 @@ func (t *PerfProfServer) check() string {
 	if t.server == nil {
 		return "not running"
 	}
-
-	return "running @" + profServer.addr + " id : " + t.id
+	return "running on Unix socket " + t.socketPath
 }
 
-func (t *PerfProfServer) stop(stop bool) error {
-	return t.stopCurrent(stop, "")
-}
-
-func (t *PerfProfServer) isRunning(id string) bool {
+func (t *PerfProfServer) stopCurrent(id, reason string) error {
 	t.rw.Lock()
-	defer t.rw.Unlock()
-
-	return t.server != nil && (id == "" || t.id == id)
-}
-
-func (t *PerfProfServer) stopCurrent(stop bool, id string) error {
-	t.rw.Lock()
-	defer t.rw.Unlock()
-
-	if id != "" && t.id != id {
+	if t.server == nil || (id != "" && t.id != id) {
+		t.rw.Unlock()
 		return nil
 	}
 
-	if stop {
-		if t.server != nil {
-			Log.Criticalf("Stop pprof server on %s, id : %s\n", t.addr, t.id)
+	server := t.server
+	listener := t.listener
+	timer := t.timer
+	socketPath := t.socketPath
+	t.server = nil
+	t.listener = nil
+	t.timer = nil
+	t.socketPath = ""
+	t.id = ""
+	t.rw.Unlock()
 
-			if err := t.server.Close(); err != nil {
-				return errors.New("failed to stop pprof server: " + err.Error() + "id :" + t.id)
-			}
-		}
+	if timer != nil {
+		timer.Stop()
 	}
 
-	t.server = nil
-	t.addr = ""
-	t.id = ""
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	err := server.Shutdown(ctx)
+	cancel()
+	if listener != nil {
+		_ = listener.Close()
+	}
+	removeErr := os.Remove(socketPath)
+	if removeErr != nil && !os.IsNotExist(removeErr) && err == nil {
+		err = removeErr
+	}
 
+	Log.Criticalf("Local pprof stopped, reason=%s\n", reason)
+	if err != nil {
+		return fmt.Errorf("stop local pprof: %w", err)
+	}
 	return nil
+}
+
+func (t *PerfProfServer) finishCurrent(id string) {
+	t.rw.Lock()
+	if t.id != id {
+		t.rw.Unlock()
+		return
+	}
+	timer := t.timer
+	socketPath := t.socketPath
+	t.server = nil
+	t.listener = nil
+	t.timer = nil
+	t.socketPath = ""
+	t.id = ""
+	t.rw.Unlock()
+
+	if timer != nil {
+		timer.Stop()
+	}
+	_ = os.Remove(socketPath)
 }

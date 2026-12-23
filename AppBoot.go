@@ -11,6 +11,7 @@ import (
 	"github.com/tauruscorpius/appcommon/Lookup/LookupConsts"
 	"github.com/tauruscorpius/appcommon/Lookup/LookupDS"
 	"github.com/tauruscorpius/appcommon/Lookup/LookupHook"
+	"github.com/tauruscorpius/appcommon/Utility/Perf"
 	"github.com/tauruscorpius/appcommon/Utility/Stack"
 )
 
@@ -39,6 +40,9 @@ func BootInit(nodeType LookupConsts.ServiceNodeType, rollingLogConfig ...*Log.Ro
 		Log.SetOutputWithConfig(cfg)
 	} else {
 		Log.SetOutput(defaultLogKey)
+	}
+	if err := Perf.EnableSignalPProf(); err != nil {
+		Log.Warnf("local signal pprof unavailable: %v\n", err)
 	}
 
 	// Max P
