@@ -12,8 +12,14 @@ import (
 	"github.com/tauruscorpius/appcommon/Log"
 )
 
+type CertificateProvider interface {
+	GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error)
+}
+
 type AppService struct {
-	mapping []PathMapping
+	mapping        []PathMapping
+	certProviderMu sync.RWMutex
+	certProvider   CertificateProvider
 }
 
 type HttpApiStartResult struct {
@@ -59,6 +65,18 @@ func (t *AppService) MergeMapping(m []PathMapping) {
 	t.mapping = append(t.mapping, m...)
 }
 
+func (t *AppService) SetCertificateProvider(provider CertificateProvider) {
+	t.certProviderMu.Lock()
+	t.certProvider = provider
+	t.certProviderMu.Unlock()
+}
+
+func (t *AppService) getCertificateProvider() CertificateProvider {
+	t.certProviderMu.RLock()
+	defer t.certProviderMu.RUnlock()
+	return t.certProvider
+}
+
 func (t *AppService) StartHttpApi(listenAddress string, addrAny bool) HttpApiStartResult {
 	running := func() bool {
 		// system running
@@ -93,32 +111,39 @@ func (t *AppService) startServer(listenAddress string, addrAny bool, mux http.Ha
 			return
 		}
 
-		homeDir := os.Getenv("HOME")
-		certKey := homeDir + string(os.PathSeparator) + "/etc/pem/server.key"
-		certPem := homeDir + string(os.PathSeparator) + "/etc/pem/server.crt"
-		cert, err := tls.LoadX509KeyPair(certPem, certKey)
-		if err != nil {
-			listener.Close()
-			Log.Errorf("Load TLS cert failed, cert [key=%s, pem=%s], error : %v\n", certKey, certPem, err)
-			errCh <- err
-			return
+		tlsConfig := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			CipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			},
+		}
+
+		if provider := t.getCertificateProvider(); provider != nil {
+			tlsConfig.GetCertificate = provider.GetCertificate
+			Log.Criticalf("Http API Listen @ %s, cert [mode=dynamic]\n", listenAddress)
+		} else {
+			homeDir := os.Getenv("HOME")
+			certKey := homeDir + string(os.PathSeparator) + "/etc/pem/server.key"
+			certPem := homeDir + string(os.PathSeparator) + "/etc/pem/server.crt"
+			cert, err := tls.LoadX509KeyPair(certPem, certKey)
+			if err != nil {
+				listener.Close()
+				Log.Errorf("Load TLS cert failed, cert [key=%s, pem=%s], error : %v\n", certKey, certPem, err)
+				errCh <- err
+				return
+			}
+			tlsConfig.Certificates = []tls.Certificate{cert}
+			Log.Criticalf("Http API Listen @ %s, cert [key=%s, pem=%s]\n", listenAddress, certKey, certPem)
 		}
 
 		server := &http.Server{
-			Addr:    listenAddress,
-			Handler: mux,
-			TLSConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				CipherSuites: []uint16{
-					tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-					tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-					tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-				},
-				Certificates: []tls.Certificate{cert},
-			},
+			Addr:      listenAddress,
+			Handler:   mux,
+			TLSConfig: tlsConfig,
 		}
-		Log.Criticalf("Http API Listen @ %s, cert [key=%s, pem=%s]\n", listenAddress, certKey, certPem)
 		close(ready)
 
 		if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {

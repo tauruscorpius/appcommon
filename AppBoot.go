@@ -1,10 +1,18 @@
 package AppCommon
 
 import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/tauruscorpius/appcommon/ApiService"
+	"github.com/tauruscorpius/appcommon/CAManager"
+	"github.com/tauruscorpius/appcommon/ExitHandler"
 	"github.com/tauruscorpius/appcommon/Log"
 	"github.com/tauruscorpius/appcommon/Lookup"
 	"github.com/tauruscorpius/appcommon/Lookup/LookupArgs"
@@ -14,6 +22,32 @@ import (
 	"github.com/tauruscorpius/appcommon/Utility/Perf"
 	"github.com/tauruscorpius/appcommon/Utility/Stack"
 )
+
+var (
+	caManagerMu     sync.RWMutex
+	caManagerCert   *CAManager.CAManagerCertificate
+	caManagerCancel context.CancelFunc
+)
+
+// GetCAManagerCertificate returns the active CA Manager certificate manager,
+// or nil if CA Manager is not enabled.
+func GetCAManagerCertificate() *CAManager.CAManagerCertificate {
+	caManagerMu.RLock()
+	defer caManagerMu.RUnlock()
+	return caManagerCert
+}
+
+func resetCAManagerCertificate() {
+	caManagerMu.Lock()
+	cancel := caManagerCancel
+	caManagerCancel = nil
+	caManagerCert = nil
+	caManagerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	ApiService.GetAppService().SetCertificateProvider(nil)
+}
 
 // hooks check
 // set loglevel
@@ -26,14 +60,46 @@ func ParseArgs() bool {
 	return lookUpArgs.ProcessAppArgs()
 }
 
-func BootInit(nodeType LookupConsts.ServiceNodeType, rollingLogConfig ...*Log.RollingLogConfig) bool {
+func BootInit(nodeType LookupConsts.ServiceNodeType, rollingLogConfig ...interface{}) bool {
 	lookUpClient := Lookup.GetNodeLookupClient()
 	lookUpArgs := LookupArgs.GetLookupAppArgs()
 
 	lookUpArgs.SetServiceNodeType(nodeType)
 	defaultLogKey := string(nodeType) + "." + lookUpArgs.Identifier
-	if len(rollingLogConfig) > 0 && rollingLogConfig[0] != nil {
-		cfg := *rollingLogConfig[0]
+
+	var (
+		logCfg *Log.RollingLogConfig
+		caCfg  *CAManager.CAManagerConfig
+		badOpt interface{}
+	)
+	for _, opt := range rollingLogConfig {
+		if opt == nil {
+			continue
+		}
+		switch v := opt.(type) {
+		case *Log.RollingLogConfig:
+			if v != nil {
+				cfg := *v
+				logCfg = &cfg
+			}
+		case Log.RollingLogConfig:
+			cfg := v
+			logCfg = &cfg
+		case *CAManager.CAManagerConfig:
+			if v != nil {
+				cfg := *v
+				caCfg = &cfg
+			}
+		case CAManager.CAManagerConfig:
+			cfg := v
+			caCfg = &cfg
+		default:
+			badOpt = opt
+		}
+	}
+
+	if logCfg != nil {
+		cfg := *logCfg
 		if cfg.LogKey == "" {
 			cfg.LogKey = defaultLogKey
 		}
@@ -41,6 +107,12 @@ func BootInit(nodeType LookupConsts.ServiceNodeType, rollingLogConfig ...*Log.Ro
 	} else {
 		Log.SetOutput(defaultLogKey)
 	}
+
+	if badOpt != nil {
+		Log.Errorf("unsupported BootInit config type: %T\n", badOpt)
+		return false
+	}
+
 	if err := Perf.EnableSignalPProf(); err != nil {
 		Log.Warnf("local signal pprof unavailable: %v\n", err)
 	}
@@ -49,8 +121,55 @@ func BootInit(nodeType LookupConsts.ServiceNodeType, rollingLogConfig ...*Log.Ro
 	Log.Criticalf("Number of cpu num[%v] \n", runtime.NumCPU())
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
+	resetCAManagerCertificate()
+	if caCfg != nil && caCfg.Enabled {
+		cfg := *caCfg
+		if strings.TrimSpace(cfg.Host) == "" && len(cfg.SANs) == 0 && lookUpArgs.ServerHost != "" {
+			if host, _, err := net.SplitHostPort(lookUpArgs.ServerHost); err == nil && host != "" {
+				cfg.Host = host
+			}
+		}
+		if strings.TrimSpace(cfg.InstanceID) == "" {
+			cfg.InstanceID = CAManager.DefaultInstanceID(string(nodeType), lookUpArgs.Identifier)
+		}
+		if strings.TrimSpace(cfg.StateFile) == "" && strings.TrimSpace(cfg.Dir) == "" {
+			baseDir := os.Getenv("HOME")
+			if baseDir == "" {
+				if userCfgDir, err := os.UserConfigDir(); err == nil {
+					baseDir = userCfgDir
+				}
+			}
+			if baseDir != "" {
+				cfg.Dir = filepath.Join(baseDir, "etc", "ca-manager", cfg.InstanceID)
+			}
+		}
+
+		parentCtx := ExitHandler.GetExitFuncChain().AppContext
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		caCtx, caCancel := context.WithCancel(parentCtx)
+		cert, err := CAManager.OpenCAManagerCertificate(caCtx, cfg)
+		if err != nil {
+			caCancel()
+			Log.Errorf("CA Manager certificate init failed: %v\n", err)
+			return false
+		}
+
+		caManagerMu.Lock()
+		caManagerCert = cert
+		caManagerCancel = caCancel
+		caManagerMu.Unlock()
+
+		ApiService.GetAppService().SetCertificateProvider(cert)
+		go cert.RunRenewal(caCtx)
+	} else if caCfg != nil {
+		Log.Infof("CA Manager config provided with Enabled=false, using default TLS certificate\n")
+	}
+
 	// client init
 	if suc := lookUpClient.Init(lookUpArgs.NodeType, lookUpArgs.Identifier, lookUpArgs.NodeLookup); !suc {
+		resetCAManagerCertificate()
 		return false
 	}
 

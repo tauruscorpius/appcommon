@@ -6,6 +6,7 @@ require (
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/json-iterator/go v1.1.12
 	github.com/oklog/ulid v1.3.1
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/redis/go-redis/v9 v9.10.0
 	github.com/satori/go.uuid v1.2.0
 	github.com/tauruscorpius/logrus v1.0.1
